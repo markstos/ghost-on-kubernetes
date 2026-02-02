@@ -2,7 +2,7 @@
 # The image is built with official Node 22 on Debian Bookworm (LTS Jod)  image and uses the Distroless base image for security and minimalism.
 
 # Stage 1: Build Environment
-FROM node:jod-trixie@sha256:0457d8a847ee5c77943f4cf070c192cf14331d306b63cfdcb12c2a90cda05060 AS build-env
+FROM docker.io/library/node:jod-trixie@sha256:0457d8a847ee5c77943f4cf070c192cf14331d306b63cfdcb12c2a90cda05060 AS build-env
 USER root
 # Create a new user and group named "nonroot" with the UID 65532 and GID 65532, not a member of the root, sudo, and sys groups, and set the home directory to /home/nonroot.
 # This user is used to run the Ghost application in the container for security reasons.
@@ -13,7 +13,6 @@ RUN groupadd -g 65532 nonroot && \
     chown -Rfv 65532:65532 /home/nonroot
 
 USER nonroot
-SHELL ["/bin/bash", "-c"]
 ENV NODE_ENV=production
 
 # Define the GHOST_VERSION build argument and set it as an environment variable
@@ -25,15 +24,20 @@ ENV GHOST_INSTALL=/home/nonroot/app/ghost
 ENV GHOST_CONTENT=/home/nonroot/app/ghost/content
 ENV GHOST_CONTENT_ORIGINAL=/home/nonroot/app/ghost/content.orig
 
-RUN mkdir -pv "$GHOST_INSTALL"
-
-# Install the latest version of Ghost CLI globally and config some workarounds to build arm64 version in Github without timeout failures
-RUN yarn config set network-timeout 60000 && \
-    yarn config set inline-builds true && \
+# Download and install Ghost directly without ghost-cli
+RUN ["/bin/bash", "-c", "set -e && \
+    mkdir -pv \"$GHOST_INSTALL\" && \
     npm config set fetch-timeout 60000 && \
     npm config set omit dev && \
-    export NODE_ENV=production && \
-    npx ghost-cli install $GHOST_VERSION --dir $GHOST_INSTALL --db mysql --dbhost mysql --no-prompt --no-stack --no-setup --color --process local
+    GHOST_TARBALL_URL=$(npm view ghost@${GHOST_VERSION} dist.tarball) && \
+    mkdir -p /tmp/ghost-download && \
+    curl -fsSL \"${GHOST_TARBALL_URL}\" -o /tmp/ghost-download/ghost.tgz && \
+    tar xzf /tmp/ghost-download/ghost.tgz --strip-components=1 -C \"$GHOST_INSTALL\" && \
+    rm -rf /tmp/ghost-download && \
+    cd \"$GHOST_INSTALL\" && \
+    yarn config set network-timeout 60000 && \
+    yarn config set inline-builds true && \
+    yarn install --no-emoji --no-progress --production"]
 
 # Move the original content directory to a backup location, create a new content directory, set the correct ownership and permissions, and switch back to the "node" user
 RUN mv -v $GHOST_CONTENT $GHOST_CONTENT_ORIGINAL && \
@@ -43,8 +47,13 @@ RUN mv -v $GHOST_CONTENT $GHOST_CONTENT_ORIGINAL && \
     chown -fv 65532 $GHOST_INSTALL && \
     chmod -v 1755 $GHOST_CONTENT
 
+# Create symlink for compatibility with official Ghost Docker image paths
+USER root
+RUN mkdir -p /var/lib && ln -sf $GHOST_INSTALL /var/lib/ghost
+USER nonroot
+
 # Stage 2: Final Image
-FROM gcr.io/distroless/nodejs22-debian13:latest@sha256:8b6e2a89c521967fdd8fa2f773de59d113a7a5b7640cf58d10a1b0d7683b2113 AS runtime 
+FROM gcr.io/distroless/nodejs22-debian13:latest@sha256:8b6e2a89c521967fdd8fa2f773de59d113a7a5b7640cf58d10a1b0d7683b2113 AS runtime
 
 # Set the installation directory and content directory for Ghost
 ENV GHOST_INSTALL_SRC=/home/nonroot/app/ghost
@@ -56,6 +65,8 @@ USER nonroot
 
 # Copy the Ghost installation directory from the build environment to the final image
 COPY --from=build-env $GHOST_INSTALL_SRC $GHOST_INSTALL
+# Copy the /var/lib/ghost symlink for compatibility with official Ghost paths
+COPY --from=build-env /var/lib/ghost /var/lib/ghost
 
 # Set the working directory to the Ghost installation directory and create a volume for the content directory
 # The volume is used to persist the data across container restarts, upgrades, and migrations. 
@@ -65,11 +76,11 @@ COPY --from=build-env $GHOST_INSTALL_SRC $GHOST_INSTALL
 WORKDIR $GHOST_INSTALL
 VOLUME $GHOST_CONTENT
 
-# Copy the entrypoint script to the current Ghost version.
-COPY --chown=65532 entrypoint.js current/entrypoint.js
+# Copy the entrypoint script to the Ghost installation directory
+COPY --chown=65532 entrypoint.js entrypoint.js
 
 # Expose port 2368 for Ghost
 EXPOSE 2368
 
 # Set the command to start Ghost with the entrypoint (See https://github.com/sredevopsorg/ghost-on-kubernetes/blob/main/entrypoint.js)
-CMD ["current/entrypoint.js"]
+CMD ["entrypoint.js"]
